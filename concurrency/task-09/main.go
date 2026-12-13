@@ -1,30 +1,70 @@
-//Вопросы:
+// Вопросы:
 // 1) Что будет если один из воркеров зависнет? Поможет ли тут закрытие канала?
 // 2) Нужен ли тут контекст, если да, то какой?
 // 3) Как поправить код, чтобы не бояться зависания воркеров ?
 // 4) Где должен проверяться `<-ctx.Done()` ?
+//
+// Ответы:
+//  1. Если воркер завис не на последней задаче, то запись в канал тоже зависнет, так как канал
+//     без буфера. Закрытие канала после цикла не поможет: туда main не дойдёт.
+//     Если завис на последней — программа завершится. Будет утёкшая горутина, но мы её не заметим,
+//     так как программа закроется.
+//  2. Да. Можно создать контекст с таймаутом и передать в воркер, а внутри сделать select и слушать его.
+//  3. Исправленный код ниже.
+//  4. В трёх местах:
+//     - у раздатчика, вокруг записи в канал: если таймаут произойдёт, раздатчик так и будет стоять
+//     и пытаться записать в канал. Нужно, чтобы он тоже отменился;
+//     - у воркера, когда он читает задачу из канала: если отмена пришла снаружи (таймаут или cancel),
+//     получатель должен об этом узнать и выйти;
+//     - у воркера во время самой работы (второй select): мы не хотим ждать, пока работа полностью
+//     закончится. Если придёт отмена, контекст сработает раньше, чем time.After.
 package main
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"time"
 )
 
-func worker(jobs <-chan int) {
-	for job := range jobs {
-		fmt.Println("processing", job)
-		time.Sleep(2 * time.Second)
+func worker(ctx context.Context, jobs <-chan int) {
+	for {
+		select {
+		case job, ok := <-jobs:
+			if !ok {
+				return
+			}
+			select {
+			case <-time.After(2 * time.Second):
+				fmt.Println("processing", job)
+			case <-ctx.Done():
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
 func main() {
 	jobs := make(chan int)
+	var wg sync.WaitGroup
 
-	go worker(jobs)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	for i := 0; i < 5; i++ {
-		jobs <- i
+	wg.Go(func() {
+		worker(ctx, jobs)
+	})
+
+	for i := range 5 {
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			return
+		}
 	}
 
-	
+	close(jobs)
+	wg.Wait()
 }
